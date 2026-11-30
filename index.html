@@ -439,7 +439,7 @@ button:disabled{cursor:not-allowed}
    1. ТОКЕН И КОНСТАНТЫ
    ========================================================== */
 const YANDEX_API = 'https://cloud-api.yandex.net/v1/disk';
-let YANDEX_TOKEN = 'ВСТАВЬТЕ_НОВЫЙ_OAUTH_ТОКЕН'; // Старый токен был опубликован в исходнике — обязательно перевыпустите его
+let YANDEX_TOKEN = 'PASTE_NEW_YANDEX_OAUTH_TOKEN_HERE'; // Вставьте сюда новый OAuth-токен Яндекс.Диска
 
 const APP_ROOT = 'app:/';
 const PUBLIC_ROOT = 'app:/_public';
@@ -496,8 +496,17 @@ function showToast(text){
    3. ЯНДЕКС.ДИСК (улучшенная обработка ошибок)
    ========================================================== */
 function yandexHeaders(extra = {}){
+  const token = String(YANDEX_TOKEN || '').trim();
+  if (!token || token === 'PASTE_NEW_YANDEX_OAUTH_TOKEN_HERE') {
+    throw new Error('Не указан OAuth-токен Яндекс.Диска. Вставьте новый токен в настройках в начале файла.');
+  }
+  // Fetch запрещает не-ASCII символы в HTTP-заголовках. Проверяем токен заранее,
+  // чтобы вместо непонятной ошибки браузера показать нормальное сообщение.
+  if (!/^[\x20-\x7E]+$/.test(token)) {
+    throw new Error('OAuth-токен содержит недопустимые символы. Проверьте, что вставлен именно токен, а не логин/пароль.');
+  }
   return {
-    'Authorization': `OAuth ${YANDEX_TOKEN}`,
+    'Authorization': `OAuth ${token}`,
     'Accept': 'application/json',
     'Content-Type': 'application/json',
     ...extra
@@ -638,13 +647,13 @@ async function loadItemMeta(folderPath){
    5. ПОЛЬЗОВАТЕЛИ
    ========================================================== */
 let currentUser = null;
-const SESSION_KEY = 'muzbase_session_v1';
+const SESSION_KEY = 'muzbase_session_v2';
 
 function saveSession(user){
   try {
-    // sessionStorage сохраняет вход при F5, но очищается при закрытии вкладки.
-    // Пароль отдельно не сохраняем; путь к папке уже содержит его по старой схеме проекта.
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify({
+    // localStorage сохраняет вход после F5 и повторного открытия браузера.
+    // Сохраняем только логин и путь папки; пароль не записываем.
+    localStorage.setItem(SESSION_KEY, JSON.stringify({
       login: user.login,
       folderPath: user.folderPath,
       isAdmin: !!user.isAdmin
@@ -653,12 +662,12 @@ function saveSession(user){
 }
 
 function clearSavedSession(){
-  try { sessionStorage.removeItem(SESSION_KEY); } catch (e){}
+  try { localStorage.removeItem(SESSION_KEY); } catch (e){}
 }
 
 async function restoreSavedSession(){
   let saved;
-  try { saved = JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null'); }
+  try { saved = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); }
   catch (e){ clearSavedSession(); return false; }
   if (!saved || !saved.login || !saved.folderPath){ return false; }
 
@@ -686,39 +695,44 @@ async function restoreSavedSession(){
 }
 
 async function loginYandex(login, pass){
-  const folderPath = `${APP_ROOT}${login}:${pass}`;
-  let folderExists = false;
-
-  try {
-    const meta = await yandexGetMeta(folderPath);
-    folderExists = meta.type === 'dir';
-  } catch (e){
-    if (!/404/.test(e.message)) throw e;
+  // Учётная запись существует только если администратор заранее создал папку
+  // app:/логин:пароль. Вход НЕ создаёт папки автоматически: иначе любой мог бы
+  // зарегистрироваться, просто введя произвольные данные.
+  const cleanLogin = String(login || '').trim();
+  const cleanPass = String(pass || '').trim();
+  if (!cleanLogin || !cleanPass) throw new Error('Введите логин и пароль');
+  if (cleanLogin.includes('/') || cleanLogin.includes('\\') || cleanPass.includes('/') || cleanPass.includes('\\')) {
+    throw new Error('Логин и пароль не должны содержать символы / или \\');
   }
-  if (!folderExists) await yandexCreateFolder(folderPath);
 
-  // Создаём публичную папку один раз
+  const folderPath = `${APP_ROOT}${cleanLogin}:${cleanPass}`;
+  let meta;
+  try {
+    meta = await yandexGetMeta(folderPath);
+  } catch (e) {
+    if (/404/.test(e.message)) throw new Error('Неверный логин или пароль. Проверьте данные или обратитесь к администратору.');
+    throw e;
+  }
+  if (!meta || meta.type !== 'dir') throw new Error('Учётная папка не найдена');
+
+  // Папка публичных материалов общая. Создаём её только если её ещё нет.
   await yandexCreateFolder(PUBLIC_ROOT);
 
-  let isAdmin = (login === 'admin' && pass === 'admin');
+  let isAdmin = (cleanLogin === 'admin' && cleanPass === 'admin');
   if (!isAdmin){
     try {
       const dlUrl = await getCachedUrl(`${folderPath}/${AUTH_FILE_NAME}`);
       const r = await fetch(dlUrl);
-      const data = await r.json();
-      if (data && data.isAdmin === true) isAdmin = true;
+      if (r.ok) {
+        const data = await r.json();
+        if (data && data.isAdmin === true) isAdmin = true;
+      }
     } catch (e){}
   }
-  if (!folderExists || (login === 'admin' && pass === 'admin')){
-    try {
-      const blob = new Blob([JSON.stringify({ login, pass, isAdmin, createdAt: new Date().toISOString() })], { type: 'application/json' });
-      await yandexUploadFile(`${folderPath}/${AUTH_FILE_NAME}`, blob);
-    } catch (e){ console.warn('auth-файл не сохранён:', e.message); }
-  }
-  currentUser = { login, pass, isAdmin, folderPath };
+
+  currentUser = { login: cleanLogin, isAdmin, folderPath };
   return currentUser;
 }
-
 async function adminListUsers(){
   const items = await yandexListFolder(APP_ROOT);
   return items
@@ -726,10 +740,22 @@ async function adminListUsers(){
     .map(it => ({ login: it.name.split(':')[0], folderPath: it.path }));
 }
 async function adminCreateUser(login, pass){
-  const folderPath = `${APP_ROOT}${login}:${pass}`;
+  const cleanLogin = String(login || '').trim();
+  const cleanPass = String(pass || '').trim();
+  if (!cleanLogin || !cleanPass) throw new Error('Введите логин и пароль');
+  if (cleanLogin.includes('/') || cleanLogin.includes('\\') || cleanPass.includes('/') || cleanPass.includes('\\')) {
+    throw new Error('Логин и пароль не должны содержать символы / или \\');
+  }
+  const folderPath = `${APP_ROOT}${cleanLogin}:${cleanPass}`;
+  try {
+    await yandexGetMeta(folderPath);
+    throw new Error('Такая учётная запись уже существует');
+  } catch (e) {
+    if (!/404/.test(e.message)) throw e;
+  }
   await yandexCreateFolder(folderPath);
   try {
-    const blob = new Blob([JSON.stringify({ login, pass, isAdmin: false, createdAt: new Date().toISOString() })], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify({ login: cleanLogin, pass: cleanPass, isAdmin: false, createdAt: new Date().toISOString() })], { type: 'application/json' });
     await yandexUploadFile(`${folderPath}/${AUTH_FILE_NAME}`, blob);
   } catch (e){ console.warn('auth-файл не сохранён:', e.message); }
 }
