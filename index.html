@@ -130,6 +130,9 @@ button:disabled{cursor:not-allowed}
 .empty .clef{font-family:'Cormorant Garamond',serif;font-size:52px;color:var(--gold-soft);line-height:1;display:inline-block}
 .empty p{margin-top:16px;font-size:14px;letter-spacing:.06em}
 
+.loading-grid{grid-column:1/-1;text-align:center;padding:80px 20px;color:var(--muted)}
+.loading-grid .spinner-lg{width:36px;height:36px;border:3px solid var(--line);border-top-color:var(--gold);border-radius:50%;margin:0 auto 18px;animation:spin .8s linear infinite}
+
 .player-bar{position:fixed;left:0;right:0;bottom:0;z-index:60;display:flex;align-items:center;gap:22px;padding:14px 40px;background:rgba(255,254,251,.94);backdrop-filter:blur(16px);border-top:1px solid var(--line);box-shadow:0 -8px 30px rgba(43,40,35,.06);transform:translateY(110%);transition:transform .45s cubic-bezier(.22,1,.36,1)}
 .player-bar.visible{transform:translateY(0)}
 .player-info{display:flex;align-items:center;gap:14px;min-width:0;flex:0 0 auto;max-width:280px}
@@ -174,7 +177,6 @@ button:disabled{cursor:not-allowed}
 .file-chip img{width:26px;height:26px;border-radius:50%;object-fit:cover;flex:0 0 auto}
 .file-chip .pdf-mini{width:26px;height:26px;border-radius:50%;display:grid;place-items:center;background:linear-gradient(160deg,#fdfaf0,#ece2cc);font-size:9px;letter-spacing:.1em;color:var(--gold);font-weight:500;flex:0 0 auto}
 
-/* Прогресс загрузки в модалке */
 .upload-progress{margin-top:4px;padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:rgba(255,254,251,.8)}
 .upload-progress[hidden]{display:none}
 .upload-progress-bar{height:6px;border-radius:100px;background:var(--line);overflow:hidden}
@@ -369,7 +371,6 @@ button:disabled{cursor:not-allowed}
       </label>
       <div class="file-previews" id="filePreviews"></div>
 
-      <!-- Прогресс загрузки -->
       <div class="upload-progress" id="uploadProgress" hidden>
         <div class="upload-progress-bar"><div class="upload-progress-fill" id="uploadProgressFill"></div></div>
         <div class="upload-progress-text" id="uploadProgressText">Загрузка…</div>
@@ -422,10 +423,11 @@ const YANDEX_API = 'https://cloud-api.yandex.net/v1/disk';
 let YANDEX_TOKEN = 'y0__wgBEJSXzeAHGJDAUCCtwZnqGTC1z4v0B9KZTpYvNQCBHHGazoPm2dUEAWZE';
 
 const APP_ROOT = 'app:/';
+const PUBLIC_ROOT = 'app:/_public';
 const AUTH_FILE_NAME = '_muzbase_auth.json';
 const META_FILE_NAME = '_meta.json';
 const URL_TTL_MS = 25 * 60 * 1000;
-const UPLOAD_TIMEOUT_MS = 5 * 60 * 1000; // 5 минут на файл
+const UPLOAD_TIMEOUT_MS = 5 * 60 * 1000;
 
 const urlCache = new Map();
 
@@ -528,7 +530,6 @@ async function getCachedUrl(path){
   return url;
 }
 
-/* Простая загрузка (для маленьких служебных файлов: auth, meta) */
 async function yandexUploadFile(diskPath, fileBlob){
   const res = await yandexFetch(`${YANDEX_API}/resources/upload?path=${encodeURIComponent(diskPath)}&overwrite=true`);
   const data = await res.json();
@@ -537,7 +538,6 @@ async function yandexUploadFile(diskPath, fileBlob){
   if (!uploadRes.ok) throw new Error(`Ошибка загрузки: ${uploadRes.status}`);
 }
 
-/* Загрузка с прогрессом (XHR, реальные байты) */
 async function yandexUploadFileWithProgress(diskPath, fileBlob, onProgress){
   const res = await yandexFetch(`${YANDEX_API}/resources/upload?path=${encodeURIComponent(diskPath)}&overwrite=true`);
   const data = await res.json();
@@ -600,6 +600,9 @@ async function loginYandex(login, pass){
   }
   if (!folderExists) await yandexCreateFolder(folderPath);
 
+  // Убеждаемся, что публичная папка существует
+  try { await yandexCreateFolder(PUBLIC_ROOT); } catch(e){}
+
   let isAdmin = (login === 'admin' && pass === 'admin');
   if (!isAdmin){
     try {
@@ -622,7 +625,7 @@ async function loginYandex(login, pass){
 async function adminListUsers(){
   const items = await yandexListFolder(APP_ROOT);
   return items
-    .filter(it => it.type === 'dir' && it.name.includes(':'))
+    .filter(it => it.type === 'dir' && it.name.includes(':') && !it.name.startsWith('_'))
     .map(it => ({ login: it.name.split(':')[0], folderPath: it.path }));
 }
 async function adminCreateUser(login, pass){
@@ -638,11 +641,12 @@ async function adminDeleteUser(folderPath){
 }
 
 /* ==========================================================
-   6. МАТЕРИАЛЫ
+   6. МАТЕРИАЛЫ (исправленная логика public/private)
    ========================================================== */
 let items = [];
 let currentFilter = 'all';
 let searchQuery = '';
+let isLoadingItems = false;
 
 function detectKindByPath(path, mime){
   const lower = (path || '').toLowerCase();
@@ -653,54 +657,93 @@ function detectKindByPath(path, mime){
   return 'other';
 }
 
-async function loadItemsFromDisk(){
-  if (!currentUser) return;
-  items = [];
+async function parseMaterialItem(it, forceVisibility = null){
   try {
-    const list = await yandexListFolder(currentUser.folderPath);
-    const materialItems = list.filter(it => !it.name.startsWith('_'));
-
-    const results = await Promise.all(materialItems.map(async it => {
-      if (it.type === 'dir'){
-        const inner = await yandexListFolder(it.path);
-        const realFiles = inner.filter(f => !f.name.startsWith('_'));
-        const files = realFiles.map(f => ({
-          name: f.name,
-          kind: detectKindByPath(f.path, f.mime_type),
-          size: f.size,
-          diskPath: f.path
-        }));
-        const meta = await loadItemMeta(it.path);
-        return {
-          id: it.path,
-          title: (meta && meta.title) || it.name.replace(/_/g, ' '),
-          composer: (meta && meta.composer) || '—',
-          type: (meta && meta.type) || (files.some(f => f.kind === 'audio') ? 'audio' : 'sheet'),
-          visibility: (meta && meta.visibility) || 'private',
-          owner: currentUser.login,
-          files,
-          diskPath: it.path
-        };
-      }
+    if (it.type === 'dir'){
+      const inner = await yandexListFolder(it.path);
+      const realFiles = inner.filter(f => !f.name.startsWith('_'));
+      const files = realFiles.map(f => ({
+        name: f.name,
+        kind: detectKindByPath(f.path, f.mime_type),
+        size: f.size,
+        diskPath: f.path
+      }));
+      const meta = await loadItemMeta(it.path);
       return {
         id: it.path,
-        title: it.name,
-        composer: '—',
-        type: detectKindByPath(it.path, it.mime_type) === 'audio' ? 'audio' : 'sheet',
-        visibility: 'private',
-        owner: currentUser.login,
-        files: [{
-          name: it.name,
-          kind: detectKindByPath(it.path, it.mime_type),
-          size: it.size,
-          diskPath: it.path
-        }],
+        title: (meta && meta.title) || it.name.replace(/_/g, ' ').replace(/^\d+_/, ''),
+        composer: (meta && meta.composer) || '—',
+        type: (meta && meta.type) || (files.some(f => f.kind === 'audio') ? 'audio' : 'sheet'),
+        visibility: forceVisibility || (meta && meta.visibility) || 'private',
+        owner: (meta && meta.owner) || '—',
+        files,
         diskPath: it.path
       };
-    }));
-    items = results;
+    }
+    // одиночный файл
+    return {
+      id: it.path,
+      title: it.name,
+      composer: '—',
+      type: detectKindByPath(it.path, it.mime_type) === 'audio' ? 'audio' : 'sheet',
+      visibility: forceVisibility || 'private',
+      owner: '—',
+      files: [{
+        name: it.name,
+        kind: detectKindByPath(it.path, it.mime_type),
+        size: it.size,
+        diskPath: it.path
+      }],
+      diskPath: it.path
+    };
+  } catch (e) {
+    console.warn('Ошибка разбора материала', it.path, e.message);
+    return null;
+  }
+}
+
+async function loadItemsFromDisk(){
+  if (!currentUser) return;
+  isLoadingItems = true;
+  render(); // покажет индикатор загрузки
+
+  items = [];
+  try {
+    // 1. Личные материалы пользователя
+    const privateRaw = await yandexListFolder(currentUser.folderPath);
+    const privateCandidates = privateRaw.filter(it => !it.name.startsWith('_'));
+    
+    const privateResults = await Promise.allSettled(
+      privateCandidates.map(it => parseMaterialItem(it, 'private'))
+    );
+    const privateItems = privateResults
+      .filter(r => r.status === 'fulfilled' && r.value)
+      .map(r => r.value);
+
+    // 2. Публичные материалы
+    let publicItems = [];
+    try {
+      await yandexCreateFolder(PUBLIC_ROOT);
+      const publicRaw = await yandexListFolder(PUBLIC_ROOT);
+      const publicCandidates = publicRaw.filter(it => !it.name.startsWith('_'));
+      
+      const publicResults = await Promise.allSettled(
+        publicCandidates.map(it => parseMaterialItem(it, 'public'))
+      );
+      publicItems = publicResults
+        .filter(r => r.status === 'fulfilled' && r.value)
+        .map(r => r.value);
+    } catch (e) {
+      console.warn('Не удалось загрузить публичные материалы:', e.message);
+    }
+
+    items = [...privateItems, ...publicItems];
   } catch (e){
     showToast('Не удалось загрузить материалы: ' + e.message);
+    console.error(e);
+  } finally {
+    isLoadingItems = false;
+    render();
   }
 }
 
@@ -770,16 +813,24 @@ function getFiltered(){
   return list;
 }
 
+function canDelete(item){
+  if (!currentUser) return false;
+  if (currentUser.isAdmin) return true;
+  return item.owner === currentUser.login;
+}
+
 function cardHTML(it){
   const isAudio = it.type === 'audio';
   const isPlayingNow = player.currentId === it.id && player.isPlaying;
   const filesCount = it.files ? it.files.length : 0;
+  const showDelete = canDelete(it);
+
   return `
   <article class="card" data-id="${esc(it.id)}">
     <div class="card-preview">
       ${coverHTML(it)}
       ${filesCount > 1 ? `<span class="file-count">${ICON.pages}${filesCount}</span>` : ''}
-      <button class="card-delete" data-action="delete" data-id="${esc(it.id)}" title="Удалить">${ICON.trash}</button>
+      ${showDelete ? `<button class="card-delete" data-action="delete" data-id="${esc(it.id)}" title="Удалить">${ICON.trash}</button>` : ''}
       ${isAudio
         ? `<button class="play-btn ${isPlayingNow ? 'playing' : ''}" data-action="play" data-id="${esc(it.id)}">${isPlayingNow ? ICON.pause : ICON.play}</button>`
         : `<button class="open-btn" data-action="open" data-id="${esc(it.id)}">Открыть</button>`}
@@ -797,6 +848,13 @@ function cardHTML(it){
 }
 
 function render(){
+  if (isLoadingItems) {
+    grid.innerHTML = `<div class="loading-grid"><div class="spinner-lg"></div><p>Загрузка библиотеки…</p></div>`;
+    pageTitle.textContent = FILTER_TITLES[currentFilter] || 'Материалы';
+    pageCount.textContent = 'загрузка…';
+    return;
+  }
+
   const list = getFiltered();
   grid.innerHTML = list.length
     ? list.map(cardHTML).join('')
@@ -945,6 +1003,10 @@ let pendingDeleteId = null;
 function openDeleteModal(id){
   const item = items.find(i => i.id === id);
   if (!item) return;
+  if (!canDelete(item)) {
+    showToast('Можно удалять только свои материалы');
+    return;
+  }
   pendingDeleteId = id;
   delName1.textContent = '«' + item.title + '»';
   delName2.textContent = '«' + item.title + '»';
@@ -966,6 +1028,11 @@ deleteModal.addEventListener('click', (e) => { if (e.target === deleteModal) clo
 async function performDelete(id){
   const item = items.find(i => i.id === id);
   if (!item){ closeDeleteModal(); return; }
+  if (!canDelete(item)) {
+    showToast('Нет прав на удаление');
+    closeDeleteModal();
+    return;
+  }
   if (player.currentId === id) stopPlayback(false);
   try {
     await yandexDelete(item.diskPath);
@@ -979,7 +1046,7 @@ async function performDelete(id){
 }
 
 /* ==========================================================
-   12. ЗАГРУЗКА (с прогрессом)
+   12. ЗАГРУЗКА (с прогрессом + правильный public/private)
    ========================================================== */
 const uploadModal = document.getElementById('uploadModal');
 const uploadForm = document.getElementById('uploadForm');
@@ -995,7 +1062,6 @@ const cancelUploadBtn = document.getElementById('cancelUpload');
 
 let isUploading = false;
 
-/* === UI-хелперы === */
 function setUploadUI(loading){
   uploadSubmitBtn.disabled = loading;
   uploadSubmitBtn.classList.toggle('loading', loading);
@@ -1032,7 +1098,6 @@ function resetUploadProgress(){
   uploadProgressHint.textContent = '';
 }
 
-/* === Открытие/закрытие === */
 document.getElementById('openUpload').addEventListener('click', () => {
   uploadModal.classList.add('visible');
   resetUploadProgress();
@@ -1050,7 +1115,6 @@ function closeUpload(){
   resetUploadProgress();
 }
 
-/* === Превью выбранных файлов === */
 upFile.addEventListener('change', () => {
   filePreviews.innerHTML = '';
   const files = Array.from(upFile.files || []);
@@ -1073,7 +1137,6 @@ upFile.addEventListener('change', () => {
   });
 });
 
-/* === Submit === */
 uploadForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (isUploading) return;
@@ -1091,15 +1154,21 @@ uploadForm.addEventListener('submit', async (e) => {
   resetUploadProgress();
   showUploadProgress(0, 'Подготовка…', 'Не закрывайте окно, пока идёт загрузка.');
 
-  const safe = title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 80);
-  const folderPath = `${currentUser.folderPath}/${safe}`;
+  // Уникальное имя папки, чтобы не было конфликтов
+  const safe = title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
+  const unique = Date.now().toString(36);
+  const folderName = `${safe}_${unique}`;
+
+  // Куда сохраняем
+  const basePath = visibility === 'public' ? PUBLIC_ROOT : currentUser.folderPath;
+  const folderPath = `${basePath}/${folderName}`;
 
   try {
-    showUploadProgress(0, 'Создание папки материала…');
+    showUploadProgress(0.05, 'Создание папки материала…');
     await yandexCreateFolder(folderPath);
 
     const total = files.length;
-    const totalBytes = files.reduce((s, f) => s + f.size, 0);
+    const totalBytes = files.reduce((s, f) => s + f.size, 0) || 1;
     let uploadedBytesBase = 0;
 
     for (let i = 0; i < files.length; i++){
@@ -1122,17 +1191,20 @@ uploadForm.addEventListener('submit', async (e) => {
       showUploadProgress(uploadedBytesBase / totalBytes, `Загрузка ${i + 1} из ${total}: ${f.name} — готово`);
     }
 
-    showUploadProgress(1, 'Сохранение метаданных…');
+    showUploadProgress(0.95, 'Сохранение метаданных…');
     await saveItemMeta(folderPath, {
-      title, composer, type, visibility,
+      title,
+      composer,
+      type,
+      visibility,
+      owner: currentUser.login,
       createdAt: new Date().toISOString()
     });
 
     showUploadProgress(1, 'Обновление библиотеки…');
     await loadItemsFromDisk();
-    render();
     showToast('Материал загружен');
-    // Закрываем сразу после успеха
+    
     isUploading = false;
     setUploadUI(false);
     closeUpload();
@@ -1181,7 +1253,6 @@ loginForm.addEventListener('submit', async (e) => {
     app.classList.add('visible');
     loginError.textContent = '';
     await loadItemsFromDisk();
-    render();
   } catch (err){
     loginError.textContent = err.message;
     loginCard.classList.remove('shake');
