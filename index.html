@@ -419,7 +419,6 @@ button:disabled{cursor:not-allowed}
    1. ТОКЕН И КОНСТАНТЫ
    ========================================================== */
 const YANDEX_API = 'https://cloud-api.yandex.net/v1/disk';
-
 let YANDEX_TOKEN = 'y0__wgBEJSXzeAHGJDAUCCtwZnqGTC1z4v0B9KZTpYvNQCBHHGazoPm2dUEAWZE';
 
 const APP_ROOT = 'app:/';
@@ -428,6 +427,7 @@ const AUTH_FILE_NAME = '_muzbase_auth.json';
 const META_FILE_NAME = '_meta.json';
 const URL_TTL_MS = 25 * 60 * 1000;
 const UPLOAD_TIMEOUT_MS = 5 * 60 * 1000;
+const CONCURRENCY = 4; // сколько материалов обогащаем одновременно
 
 const urlCache = new Map();
 
@@ -473,7 +473,7 @@ function showToast(text){
 }
 
 /* ==========================================================
-   3. ЯНДЕКС.ДИСК
+   3. ЯНДЕКС.ДИСК (улучшенная обработка ошибок)
    ========================================================== */
 function yandexHeaders(extra = {}){
   return {
@@ -502,13 +502,26 @@ async function yandexGetMeta(path){
   return res.json();
 }
 async function yandexListFolder(path){
-  const meta = await yandexGetMeta(path);
-  return (meta._embedded && meta._embedded.items) || [];
+  try {
+    const meta = await yandexGetMeta(path);
+    return (meta._embedded && meta._embedded.items) || [];
+  } catch (e) {
+    if (/404/.test(e.message)) return [];
+    throw e;
+  }
 }
 async function yandexCreateFolder(path){
+  // Сначала проверяем существование, чтобы не получать 409 в консоли
+  try {
+    await yandexGetMeta(path);
+    return; // уже существует
+  } catch (e) {
+    if (!/404/.test(e.message)) throw e;
+  }
+  // Папки нет — создаём
   try {
     await yandexFetch(`${YANDEX_API}/resources?path=${encodeURIComponent(path)}`, { method: 'PUT' });
-  } catch (e){
+  } catch (e) {
     if (!/409/.test(e.message)) throw e;
   }
 }
@@ -600,8 +613,8 @@ async function loginYandex(login, pass){
   }
   if (!folderExists) await yandexCreateFolder(folderPath);
 
-  // Убеждаемся, что публичная папка существует
-  try { await yandexCreateFolder(PUBLIC_ROOT); } catch(e){}
+  // Создаём публичную папку один раз
+  await yandexCreateFolder(PUBLIC_ROOT);
 
   let isAdmin = (login === 'admin' && pass === 'admin');
   if (!isAdmin){
@@ -610,7 +623,7 @@ async function loginYandex(login, pass){
       const r = await fetch(dlUrl);
       const data = await r.json();
       if (data && data.isAdmin === true) isAdmin = true;
-    } catch (e){ /* нет auth */ }
+    } catch (e){}
   }
   if (!folderExists || (login === 'admin' && pass === 'admin')){
     try {
@@ -641,7 +654,7 @@ async function adminDeleteUser(folderPath){
 }
 
 /* ==========================================================
-   6. МАТЕРИАЛЫ (исправленная логика public/private)
+   6. МАТЕРИАЛЫ — быстрая загрузка + фоновое обогащение
    ========================================================== */
 let items = [];
 let currentFilter = 'all';
@@ -657,91 +670,104 @@ function detectKindByPath(path, mime){
   return 'other';
 }
 
-async function parseMaterialItem(it, forceVisibility = null){
+function cleanFolderName(name){
+  return name.replace(/_/g, ' ').replace(/^\d+[a-z]*_/, '').trim() || name;
+}
+
+// Быстрое создание карточки только по имени папки (без запросов)
+function makeQuickItem(it, visibility, ownerFallback){
+  return {
+    id: it.path,
+    title: cleanFolderName(it.name),
+    composer: '—',
+    type: 'sheet',
+    visibility,
+    owner: ownerFallback || '—',
+    files: [],
+    diskPath: it.path,
+    _enriched: false
+  };
+}
+
+// Полное обогащение одного материала (мета + файлы)
+async function enrichItem(item){
+  if (item._enriched) return item;
   try {
-    if (it.type === 'dir'){
-      const inner = await yandexListFolder(it.path);
-      const realFiles = inner.filter(f => !f.name.startsWith('_'));
-      const files = realFiles.map(f => ({
-        name: f.name,
-        kind: detectKindByPath(f.path, f.mime_type),
-        size: f.size,
-        diskPath: f.path
-      }));
-      const meta = await loadItemMeta(it.path);
-      return {
-        id: it.path,
-        title: (meta && meta.title) || it.name.replace(/_/g, ' ').replace(/^\d+_/, ''),
-        composer: (meta && meta.composer) || '—',
-        type: (meta && meta.type) || (files.some(f => f.kind === 'audio') ? 'audio' : 'sheet'),
-        visibility: forceVisibility || (meta && meta.visibility) || 'private',
-        owner: (meta && meta.owner) || '—',
-        files,
-        diskPath: it.path
-      };
+    const inner = await yandexListFolder(item.diskPath);
+    const realFiles = inner.filter(f => !f.name.startsWith('_'));
+    item.files = realFiles.map(f => ({
+      name: f.name,
+      kind: detectKindByPath(f.path, f.mime_type),
+      size: f.size,
+      diskPath: f.path
+    }));
+
+    const meta = await loadItemMeta(item.diskPath);
+    if (meta){
+      if (meta.title) item.title = meta.title;
+      if (meta.composer) item.composer = meta.composer;
+      if (meta.type) item.type = meta.type;
+      if (meta.visibility) item.visibility = meta.visibility;
+      if (meta.owner) item.owner = meta.owner;
+    } else {
+      // если меты нет — определяем тип по файлам
+      if (item.files.some(f => f.kind === 'audio')) item.type = 'audio';
     }
-    // одиночный файл
-    return {
-      id: it.path,
-      title: it.name,
-      composer: '—',
-      type: detectKindByPath(it.path, it.mime_type) === 'audio' ? 'audio' : 'sheet',
-      visibility: forceVisibility || 'private',
-      owner: '—',
-      files: [{
-        name: it.name,
-        kind: detectKindByPath(it.path, it.mime_type),
-        size: it.size,
-        diskPath: it.path
-      }],
-      diskPath: it.path
-    };
+    item._enriched = true;
   } catch (e) {
-    console.warn('Ошибка разбора материала', it.path, e.message);
-    return null;
+    console.warn('Ошибка обогащения', item.diskPath, e.message);
   }
+  return item;
+}
+
+// Ограниченная параллельность
+async function mapWithConcurrency(arr, fn, limit = CONCURRENCY){
+  const results = [];
+  const executing = [];
+  for (const item of arr) {
+    const p = Promise.resolve().then(() => fn(item));
+    results.push(p);
+    if (limit <= arr.length) {
+      const e = p.then(() => executing.splice(executing.indexOf(e), 1));
+      executing.push(e);
+      if (executing.length >= limit) await Promise.race(executing);
+    }
+  }
+  return Promise.all(results);
 }
 
 async function loadItemsFromDisk(){
   if (!currentUser) return;
   isLoadingItems = true;
-  render(); // покажет индикатор загрузки
+  render();
 
-  items = [];
   try {
-    // 1. Личные материалы пользователя
-    const privateRaw = await yandexListFolder(currentUser.folderPath);
-    const privateCandidates = privateRaw.filter(it => !it.name.startsWith('_'));
-    
-    const privateResults = await Promise.allSettled(
-      privateCandidates.map(it => parseMaterialItem(it, 'private'))
-    );
-    const privateItems = privateResults
-      .filter(r => r.status === 'fulfilled' && r.value)
-      .map(r => r.value);
+    // 1. Быстро получаем списки папок
+    const [privateRaw, publicRaw] = await Promise.all([
+      yandexListFolder(currentUser.folderPath),
+      yandexListFolder(PUBLIC_ROOT)
+    ]);
 
-    // 2. Публичные материалы
-    let publicItems = [];
-    try {
-      await yandexCreateFolder(PUBLIC_ROOT);
-      const publicRaw = await yandexListFolder(PUBLIC_ROOT);
-      const publicCandidates = publicRaw.filter(it => !it.name.startsWith('_'));
-      
-      const publicResults = await Promise.allSettled(
-        publicCandidates.map(it => parseMaterialItem(it, 'public'))
-      );
-      publicItems = publicResults
-        .filter(r => r.status === 'fulfilled' && r.value)
-        .map(r => r.value);
-    } catch (e) {
-      console.warn('Не удалось загрузить публичные материалы:', e.message);
-    }
+    const privateCandidates = privateRaw.filter(it => it.type === 'dir' && !it.name.startsWith('_'));
+    const publicCandidates  = publicRaw.filter(it => it.type === 'dir' && !it.name.startsWith('_'));
 
-    items = [...privateItems, ...publicItems];
+    // 2. Создаём быстрые карточки
+    const quickPrivate = privateCandidates.map(it => makeQuickItem(it, 'private', currentUser.login));
+    const quickPublic  = publicCandidates.map(it => makeQuickItem(it, 'public', '—'));
+
+    items = [...quickPrivate, ...quickPublic];
+    isLoadingItems = false;
+    render(); // сразу показываем что-то на экране
+
+    // 3. В фоне обогащаем метаданными и файлами
+    await mapWithConcurrency(items, async (item) => {
+      await enrichItem(item);
+      render(); // обновляем UI по мере готовности
+    }, CONCURRENCY);
+
   } catch (e){
     showToast('Не удалось загрузить материалы: ' + e.message);
     console.error(e);
-  } finally {
     isLoadingItems = false;
     render();
   }
@@ -907,6 +933,9 @@ async function playItem(id){
   if (!item) return;
   if (player.currentId === id && player.isPlaying){ pausePlayback(); return; }
 
+  // Если материал ещё не обогащён — обогащаем
+  if (!item._enriched) await enrichItem(item);
+
   stopPlayback(true);
   player.currentId = id;
   playerTitle.textContent = item.title;
@@ -982,6 +1011,7 @@ grid.addEventListener('click', async (e) => {
   if (action === 'play') playItem(id);
   else if (action === 'delete') openDeleteModal(id);
   else if (action === 'open'){
+    if (!item._enriched) await enrichItem(item);
     const f = item.files && item.files[0];
     if (f && f.diskPath){
       try { window.open(await getCachedUrl(f.diskPath), '_blank'); }
@@ -1037,7 +1067,7 @@ async function performDelete(id){
   try {
     await yandexDelete(item.diskPath);
     urlCache.delete(item.diskPath);
-    for (const f of item.files) urlCache.delete(f.diskPath);
+    for (const f of (item.files || [])) urlCache.delete(f.diskPath);
     items = items.filter(i => i.id !== id);
     render();
     showToast('Материал удалён');
@@ -1046,7 +1076,7 @@ async function performDelete(id){
 }
 
 /* ==========================================================
-   12. ЗАГРУЗКА (с прогрессом + правильный public/private)
+   12. ЗАГРУЗКА
    ========================================================== */
 const uploadModal = document.getElementById('uploadModal');
 const uploadForm = document.getElementById('uploadForm');
@@ -1154,12 +1184,9 @@ uploadForm.addEventListener('submit', async (e) => {
   resetUploadProgress();
   showUploadProgress(0, 'Подготовка…', 'Не закрывайте окно, пока идёт загрузка.');
 
-  // Уникальное имя папки, чтобы не было конфликтов
   const safe = title.replace(/[\\/:*?"<>|]/g, '_').slice(0, 60);
   const unique = Date.now().toString(36);
   const folderName = `${safe}_${unique}`;
-
-  // Куда сохраняем
   const basePath = visibility === 'public' ? PUBLIC_ROOT : currentUser.folderPath;
   const folderPath = `${basePath}/${folderName}`;
 
@@ -1181,22 +1208,15 @@ uploadForm.addEventListener('submit', async (e) => {
         (ratio, loaded, size) => {
           const overall = (uploadedBytesBase + loaded) / totalBytes;
           const pct = Math.round(ratio * 100);
-          showUploadProgress(
-            overall,
-            `Загрузка ${i + 1} из ${total}: ${f.name} — ${pct}% (${humanSize(loaded)} из ${humanSize(size)})`
-          );
+          showUploadProgress(overall, `Загрузка ${i + 1} из ${total}: ${f.name} — ${pct}% (${humanSize(loaded)} из ${humanSize(size)})`);
         }
       );
       uploadedBytesBase += f.size;
-      showUploadProgress(uploadedBytesBase / totalBytes, `Загрузка ${i + 1} из ${total}: ${f.name} — готово`);
     }
 
     showUploadProgress(0.95, 'Сохранение метаданных…');
     await saveItemMeta(folderPath, {
-      title,
-      composer,
-      type,
-      visibility,
+      title, composer, type, visibility,
       owner: currentUser.login,
       createdAt: new Date().toISOString()
     });
@@ -1210,13 +1230,13 @@ uploadForm.addEventListener('submit', async (e) => {
     closeUpload();
   } catch (err){
     const msg = err.message || String(err);
-    let hint = 'Файл мог не загрузиться по нескольким причинам. Проверьте консоль (F12).';
+    let hint = 'Проверьте консоль (F12).';
     if (/CORS|Failed to fetch|network|HTTP 0/i.test(msg)){
-      hint = 'Браузер блокирует прямую загрузку файлов на uploader.disk.yandex.net по CORS — нужен серверный прокси. Это ограничение браузера, не вашего кода.';
+      hint = 'Браузер блокирует прямую загрузку на uploader.disk.yandex.net (CORS). Нужен серверный прокси.';
     } else if (/401/i.test(msg)){
-      hint = 'Токен недействителен — возможно, истёк. Получите новый на oauth.yandex.ru.';
+      hint = 'Токен недействителен. Получите новый на oauth.yandex.ru.';
     } else if (/403/i.test(msg)){
-      hint = 'Токену не хватает прав. Нужен scope cloud_api:disk.app_folder.';
+      hint = 'Токену не хватает прав (нужен scope cloud_api:disk.app_folder).';
     }
     showUploadError('Ошибка: ' + msg, hint);
     showToast('Ошибка загрузки');
